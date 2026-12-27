@@ -7,6 +7,7 @@ const HOST = process.env.HOST || "0.0.0.0"
 const GOWA_URL = (process.env.GOWA_URL || "http://gowa:3000").replace(/\/+$/, "")
 const GOWA_BASIC_AUTH = (process.env.GOWA_BASIC_AUTH || "").trim()
 const WA_API_KEY = (process.env.WA_API_KEY || "").trim()
+const DEFAULT_DEVICE_ID = (process.env.GOWA_DEVICE_ID || "default").trim()
 
 const ANTI_BAN_MIN_DELAY_MS = Math.max(
   0,
@@ -160,36 +161,156 @@ async function readJsonBody(req, maxBytes = 256 * 1024) {
   return JSON.parse(raw)
 }
 
-function extractDevices(gowaBody) {
+function extractRawList(gowaBody) {
   const results = gowaBody?.results
   if (Array.isArray(results)) return results
+  if (results && typeof results === "object" && Array.isArray(results.devices)) {
+    return results.devices
+  }
   if (Array.isArray(gowaBody?.data)) return gowaBody.data
-  if (results && typeof results === "object" && results.device) {
+  if (results && typeof results === "object" && (results.device || results.id)) {
     return [results]
   }
   return []
 }
 
+function normalizeDevice(raw) {
+  const id = String(raw.id || raw.device_id || "").trim()
+  const jid = String(raw.jid || raw.device || raw.phone_number || "").trim()
+  const name = String(raw.name || raw.display_name || id || jid || "").trim()
+  const state = String(raw.state || raw.status || "").toLowerCase()
+
+  let connected = false
+  if (typeof raw.logged_in === "boolean") {
+    connected = raw.logged_in
+  } else if (typeof raw.is_logged_in === "boolean") {
+    connected = raw.is_logged_in
+  } else if (typeof raw.connected === "boolean") {
+    connected = raw.connected && Boolean(jid || state !== "disconnected")
+  } else if (state) {
+    connected = state === "logged_in" || state === "connected" || state === "online"
+  } else if (jid) {
+    connected = true
+  }
+
+  return {
+    id,
+    name,
+    device: jid || id,
+    jid,
+    state: state || (connected ? "connected" : "disconnected"),
+    connected,
+  }
+}
+
+async function listGowaDevices() {
+  // Try GOWA v8 multi-device registry endpoint first: GET /devices
+  const v8 = await gowaFetch("/devices", { method: "GET" })
+  if (v8.ok) {
+    const devices = extractRawList(v8.body).map(normalizeDevice)
+    return { ok: true, mode: "v8", devices, raw: v8.body }
+  }
+
+  // Fallback to legacy GOWA endpoint: GET /app/devices
+  const legacy = await gowaFetch("/app/devices", { method: "GET" })
+  if (legacy.ok) {
+    const devices = extractRawList(legacy.body).map(normalizeDevice)
+    return { ok: true, mode: "legacy", devices, raw: legacy.body }
+  }
+
+  // If GOWA is reachable (e.g. returned 400 "no device") rather than auth/5xx, treat as 0 devices
+  if (v8.status === 401 || legacy.status === 401) {
+    return {
+      ok: false,
+      status: 502,
+      error: "GOWA Basic Auth ditolak (HTTP 401). Cek GOWA_BASIC_AUTH.",
+    }
+  }
+
+  return {
+    ok: false,
+    status: 502,
+    error:
+      v8.body?.message ||
+      legacy.body?.message ||
+      `GOWA returned HTTP ${v8.status} on /devices and HTTP ${legacy.status} on /app/devices`,
+  }
+}
+
+async function resolveOrCreateDeviceId(createIfMissing = false) {
+  const list = await listGowaDevices()
+  if (!list.ok) {
+    return { ok: false, error: list.error, deviceId: null }
+  }
+
+  const active =
+    list.devices.find((d) => d.connected && d.id) ||
+    list.devices.find((d) => d.id)
+
+  if (active?.id) {
+    return { ok: true, mode: list.mode, deviceId: active.id, devices: list.devices }
+  }
+
+  if (!createIfMissing || list.mode !== "v8") {
+    return { ok: true, mode: list.mode, deviceId: null, devices: list.devices }
+  }
+
+  // Create default device slot in GOWA v8 before QR login
+  const created = await gowaFetch("/devices", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ device_id: DEFAULT_DEVICE_ID }),
+  })
+
+  if (!created.ok) {
+    // Re-check list in case device already existed
+    const retry = await listGowaDevices()
+    const existing = retry.ok ? retry.devices.find((d) => d.id) : null
+    if (existing?.id) {
+      return { ok: true, mode: "v8", deviceId: existing.id, devices: retry.devices }
+    }
+    return {
+      ok: false,
+      error:
+        created.body?.message ||
+        `Gagal membuat device slot di GOWA (HTTP ${created.status}).`,
+      deviceId: null,
+    }
+  }
+
+  const createdId =
+    created.body?.results?.id ||
+    created.body?.results?.device_id ||
+    created.body?.id ||
+    DEFAULT_DEVICE_ID
+
+  return { ok: true, mode: "v8", deviceId: String(createdId), devices: [] }
+}
+
+function deviceHeaders(deviceId, extra = {}) {
+  return {
+    ...extra,
+    ...(deviceId ? { "X-Device-Id": deviceId } : {}),
+  }
+}
+
 async function handleStatus(res) {
-  const upstream = await gowaFetch("/app/devices", { method: "GET" })
-  if (!upstream.ok) {
+  const list = await listGowaDevices()
+  if (!list.ok) {
     return sendJson(res, 502, {
       ok: false,
       connected: false,
-      error:
-        upstream.body?.message ||
-        `GOWA returned HTTP ${upstream.status} on /app/devices`,
+      error: list.error,
       queueLength,
     })
   }
 
-  const devices = extractDevices(upstream.body)
-  const connected = devices.length > 0
+  const connected = list.devices.some((d) => d.connected)
 
   return sendJson(res, 200, {
     ok: true,
     connected,
-    devices,
+    devices: list.devices,
     queueLength,
     antiBan: {
       minDelayMs: ANTI_BAN_MIN_DELAY_MS,
@@ -199,7 +320,19 @@ async function handleStatus(res) {
 }
 
 async function handleLoginQr(res) {
-  const upstream = await gowaFetch("/app/login", { method: "GET" })
+  const resolved = await resolveOrCreateDeviceId(true)
+  if (!resolved.ok) {
+    return sendJson(res, 502, {
+      ok: false,
+      error: resolved.error || "Gagal menyiapkan device di GOWA.",
+    })
+  }
+
+  const upstream = await gowaFetch("/app/login", {
+    method: "GET",
+    headers: deviceHeaders(resolved.deviceId),
+  })
+
   if (!upstream.ok) {
     const message =
       upstream.body?.message ||
@@ -244,7 +377,7 @@ async function handleLoginQr(res) {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
     const imgRes = await fetch(qrUrl, {
-      headers: gowaHeaders(),
+      headers: gowaHeaders(deviceHeaders(resolved.deviceId)),
       signal: controller.signal,
     })
     if (!imgRes.ok) {
@@ -261,6 +394,7 @@ async function handleLoginQr(res) {
       alreadyConnected: false,
       qrDataUrl: `data:${mime};base64,${base64}`,
       qrDuration,
+      deviceId: resolved.deviceId,
     })
   } finally {
     clearTimeout(timer)
@@ -268,7 +402,11 @@ async function handleLoginQr(res) {
 }
 
 async function handleReconnect(res) {
-  const upstream = await gowaFetch("/app/reconnect", { method: "GET" })
+  const resolved = await resolveOrCreateDeviceId(false)
+  const upstream = await gowaFetch("/app/reconnect", {
+    method: "GET",
+    headers: deviceHeaders(resolved.deviceId),
+  })
   if (!upstream.ok) {
     return sendJson(res, 502, {
       ok: false,
@@ -286,7 +424,11 @@ async function handleReconnect(res) {
 }
 
 async function handleLogout(res) {
-  const upstream = await gowaFetch("/app/logout", { method: "GET" })
+  const resolved = await resolveOrCreateDeviceId(false)
+  const upstream = await gowaFetch("/app/logout", {
+    method: "GET",
+    headers: deviceHeaders(resolved.deviceId),
+  })
   if (!upstream.ok) {
     return sendJson(res, 502, {
       ok: false,
@@ -352,7 +494,9 @@ async function handleSend(req, res) {
     })
   }
 
+  const resolved = await resolveOrCreateDeviceId(false)
   const startedAt = Date.now()
+
   const result = await enqueueSend(async () => {
     let delayAppliedMs = 0
     if (lastSentAt > 0 && ANTI_BAN_MAX_DELAY_MS > 0) {
@@ -376,7 +520,9 @@ async function handleSend(req, res) {
 
     const upstream = await gowaFetch("/send/message", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: deviceHeaders(resolved.deviceId, {
+        "Content-Type": "application/json",
+      }),
       body: JSON.stringify(payload),
     })
 
