@@ -1,0 +1,35 @@
+services:
+  gowa:
+    image: aldinokemal2104/go-whatsapp-web-multidevice:latest
+    restart: unless-stopped
+    volumes:
+      - gowa_storages:/app/storages
+      - gowa_statics:/app/statics
+    environment:
+      - APP_PORT=3000
+      - APP_BASIC_AUTH=${GOWA_BASIC_AUTH:-admin:GantiPasswordKuat123}
+      - WHATSAPP_AUTO_MARK_READ=false
+      - WHATSAPP_CHAT_STORAGE=false
+    command: rest
+
+  wa-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - gowa
+    ports:
+      - "${WA_API_PORT:-3001}:3001"
+    environment:
+      - PORT=3001
+      - GOWA_URL=http://gowa:3000
+      - GOWA_BASIC_AUTH=${GOWA_BASIC_AUTH:-admin:GantiPasswordKuat123}
+      - WA_API_KEY=${WA_API_KEY}
+      - ANTI_BAN_MIN_DELAY_MS=${ANTI_BAN_MIN_DELAY_MS:-2500}
+      - ANTI_BAN_MAX_DELAY_MS=${ANTI_BAN_MAX_DELAY_MS:-6000}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
+
+volumes:
+  gowa_storages:
+  gowa_statics:
