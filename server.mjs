@@ -164,13 +164,14 @@ async function readJsonBody(req, maxBytes = 256 * 1024) {
 function extractRawList(gowaBody) {
   const results = gowaBody?.results
   if (Array.isArray(results)) return results
-  if (results && typeof results === "object" && Array.isArray(results.devices)) {
-    return results.devices
+  if (results && typeof results === "object") {
+    if (Array.isArray(results.data)) return results.data
+    if (Array.isArray(results.devices)) return results.devices
+    if (Array.isArray(results.list)) return results.list
+    if (results.device || results.id || results.device_id) return [results]
   }
   if (Array.isArray(gowaBody?.data)) return gowaBody.data
-  if (results && typeof results === "object" && (results.device || results.id)) {
-    return [results]
-  }
+  if (Array.isArray(gowaBody?.devices)) return gowaBody.devices
   return []
 }
 
