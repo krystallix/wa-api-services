@@ -186,9 +186,14 @@ function normalizeDevice(raw) {
   } else if (typeof raw.is_logged_in === "boolean") {
     connected = raw.is_logged_in
   } else if (typeof raw.connected === "boolean") {
-    connected = raw.connected && Boolean(jid || state !== "disconnected")
+    connected = raw.connected
   } else if (state) {
-    connected = state === "logged_in" || state === "connected" || state === "online"
+    connected =
+      state === "logged_in" ||
+      state === "logged in" ||
+      state === "connected" ||
+      state === "online" ||
+      state === "active"
   } else if (jid) {
     connected = true
   }
@@ -207,8 +212,33 @@ async function listGowaDevices() {
   // Try GOWA v8 multi-device registry endpoint first: GET /devices
   const v8 = await gowaFetch("/devices", { method: "GET" })
   if (v8.ok) {
-    const devices = extractRawList(v8.body).map(normalizeDevice)
-    return { ok: true, mode: "v8", devices, raw: v8.body }
+    const baseDevices = extractRawList(v8.body).map(normalizeDevice)
+    // Enrich each v8 device with live GET /devices/{id}/status so connected/logged_in/jid are always accurate
+    const enriched = await Promise.all(
+      baseDevices.map(async (dev) => {
+        if (!dev.id) return dev
+        const st = await gowaFetch(
+          `/devices/${encodeURIComponent(dev.id)}/status`,
+          {
+            method: "GET",
+            headers: deviceHeaders(dev.id),
+          }
+        )
+        if (!st.ok || !st.body) return dev
+        const liveRaw =
+          st.body?.results && typeof st.body.results === "object"
+            ? st.body.results
+            : st.body
+        const merged = normalizeDevice({ ...dev, ...liveRaw, id: dev.id })
+        return {
+          ...merged,
+          connected: Boolean(merged.connected || dev.connected),
+          jid: merged.jid || dev.jid,
+          device: merged.jid || dev.jid || dev.id,
+        }
+      })
+    )
+    return { ok: true, mode: "v8", devices: enriched, raw: v8.body }
   }
 
   // Fallback to legacy GOWA endpoint: GET /app/devices
@@ -428,71 +458,71 @@ async function handleLoginQr(res) {
 
 async function handleReconnect(res) {
   const resolved = await resolveOrCreateDeviceId(false)
-  let upstream =
-    resolved.mode === "v8" && resolved.deviceId
-      ? await gowaFetch(
-          `/devices/${encodeURIComponent(resolved.deviceId)}/reconnect`,
-          {
-            method: "POST",
-            headers: deviceHeaders(resolved.deviceId),
-          }
-        )
-      : { ok: false, status: 404, body: null }
+  const attempts = []
+  if (resolved.mode === "v8" && resolved.deviceId) {
+    const id = encodeURIComponent(resolved.deviceId)
+    attempts.push({ path: `/devices/${id}/reconnect`, method: "POST" })
+    attempts.push({ path: `/devices/${id}/reconnect`, method: "GET" })
+  }
+  attempts.push({ path: "/app/reconnect", method: "GET" })
 
-  if (!upstream.ok && (upstream.status === 404 || upstream.status === 405)) {
-    upstream = await gowaFetch("/app/reconnect", {
-      method: "GET",
+  let last = { ok: false, status: 502, body: null }
+  for (const attempt of attempts) {
+    last = await gowaFetch(attempt.path, {
+      method: attempt.method,
       headers: deviceHeaders(resolved.deviceId),
     })
+    if (last.ok) {
+      return sendJson(res, 200, {
+        ok: true,
+        message: last.body?.message || "Reconnect triggered.",
+        raw: last.body,
+      })
+    }
   }
-  if (!upstream.ok) {
-    return sendJson(res, 502, {
-      ok: false,
-      error:
-        upstream.body?.message ||
-        `GOWA returned HTTP ${upstream.status} on reconnect`,
-      raw: upstream.body,
-    })
-  }
-  return sendJson(res, 200, {
-    ok: true,
-    message: upstream.body?.message || "Reconnect triggered.",
-    raw: upstream.body,
+
+  console.error("[wa-api] reconnect failed:", last.status, last.body)
+  return sendJson(res, 502, {
+    ok: false,
+    error:
+      last.body?.message ||
+      `GOWA returned HTTP ${last.status} on reconnect`,
+    raw: last.body,
   })
 }
 
 async function handleLogout(res) {
   const resolved = await resolveOrCreateDeviceId(false)
-  let upstream =
-    resolved.mode === "v8" && resolved.deviceId
-      ? await gowaFetch(
-          `/devices/${encodeURIComponent(resolved.deviceId)}/logout`,
-          {
-            method: "POST",
-            headers: deviceHeaders(resolved.deviceId),
-          }
-        )
-      : { ok: false, status: 404, body: null }
+  const attempts = []
+  if (resolved.mode === "v8" && resolved.deviceId) {
+    const id = encodeURIComponent(resolved.deviceId)
+    attempts.push({ path: `/devices/${id}/logout`, method: "POST" })
+    attempts.push({ path: `/devices/${id}/logout`, method: "GET" })
+  }
+  attempts.push({ path: "/app/logout", method: "GET" })
 
-  if (!upstream.ok && (upstream.status === 404 || upstream.status === 405)) {
-    upstream = await gowaFetch("/app/logout", {
-      method: "GET",
+  let last = { ok: false, status: 502, body: null }
+  for (const attempt of attempts) {
+    last = await gowaFetch(attempt.path, {
+      method: attempt.method,
       headers: deviceHeaders(resolved.deviceId),
     })
+    if (last.ok) {
+      return sendJson(res, 200, {
+        ok: true,
+        message: last.body?.message || "Logged out successfully.",
+        raw: last.body,
+      })
+    }
   }
-  if (!upstream.ok) {
-    return sendJson(res, 502, {
-      ok: false,
-      error:
-        upstream.body?.message ||
-        `GOWA returned HTTP ${upstream.status} on logout`,
-      raw: upstream.body,
-    })
-  }
-  return sendJson(res, 200, {
-    ok: true,
-    message: upstream.body?.message || "Logged out successfully.",
-    raw: upstream.body,
+
+  console.error("[wa-api] logout failed:", last.status, last.body)
+  return sendJson(res, 502, {
+    ok: false,
+    error:
+      last.body?.message ||
+      `GOWA returned HTTP ${last.status} on logout`,
+    raw: last.body,
   })
 }
 
