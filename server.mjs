@@ -256,11 +256,20 @@ async function resolveOrCreateDeviceId(createIfMissing = false) {
   }
 
   // Create default device slot in GOWA v8 before QR login
-  const created = await gowaFetch("/devices", {
+  let created = await gowaFetch("/devices", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ device_id: DEFAULT_DEVICE_ID }),
   })
+
+  if (!created.ok) {
+    // Fallback: let GOWA auto-generate device ID with empty body
+    created = await gowaFetch("/devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    })
+  }
 
   if (!created.ok) {
     // Re-check list in case device already existed
@@ -269,6 +278,7 @@ async function resolveOrCreateDeviceId(createIfMissing = false) {
     if (existing?.id) {
       return { ok: true, mode: "v8", deviceId: existing.id, devices: retry.devices }
     }
+    console.error("[wa-api] POST /devices failed:", created.status, created.body)
     return {
       ok: false,
       error:
@@ -328,16 +338,31 @@ async function handleLoginQr(res) {
     })
   }
 
-  const upstream = await gowaFetch("/app/login", {
-    method: "GET",
-    headers: deviceHeaders(resolved.deviceId),
-  })
+  // Try GOWA v8 per-device endpoint first: GET /devices/{id}/login, then fallback to GET /app/login
+  let upstream =
+    resolved.mode === "v8" && resolved.deviceId
+      ? await gowaFetch(
+          `/devices/${encodeURIComponent(resolved.deviceId)}/login`,
+          {
+            method: "GET",
+            headers: deviceHeaders(resolved.deviceId),
+          }
+        )
+      : { ok: false, status: 404, body: null }
+
+  if (!upstream.ok && upstream.status === 404) {
+    upstream = await gowaFetch("/app/login", {
+      method: "GET",
+      headers: deviceHeaders(resolved.deviceId),
+    })
+  }
 
   if (!upstream.ok) {
+    console.error("[wa-api] login QR upstream failed:", upstream.status, upstream.body)
     const message =
       upstream.body?.message ||
       (typeof upstream.body === "string" ? upstream.body : "") ||
-      `GOWA returned HTTP ${upstream.status} on /app/login`
+      `GOWA returned HTTP ${upstream.status} on login`
     return sendJson(res, upstream.status === 400 ? 400 : 502, {
       ok: false,
       error: message,
@@ -403,16 +428,29 @@ async function handleLoginQr(res) {
 
 async function handleReconnect(res) {
   const resolved = await resolveOrCreateDeviceId(false)
-  const upstream = await gowaFetch("/app/reconnect", {
-    method: "GET",
-    headers: deviceHeaders(resolved.deviceId),
-  })
+  let upstream =
+    resolved.mode === "v8" && resolved.deviceId
+      ? await gowaFetch(
+          `/devices/${encodeURIComponent(resolved.deviceId)}/reconnect`,
+          {
+            method: "POST",
+            headers: deviceHeaders(resolved.deviceId),
+          }
+        )
+      : { ok: false, status: 404, body: null }
+
+  if (!upstream.ok && (upstream.status === 404 || upstream.status === 405)) {
+    upstream = await gowaFetch("/app/reconnect", {
+      method: "GET",
+      headers: deviceHeaders(resolved.deviceId),
+    })
+  }
   if (!upstream.ok) {
     return sendJson(res, 502, {
       ok: false,
       error:
         upstream.body?.message ||
-        `GOWA returned HTTP ${upstream.status} on /app/reconnect`,
+        `GOWA returned HTTP ${upstream.status} on reconnect`,
       raw: upstream.body,
     })
   }
@@ -425,16 +463,29 @@ async function handleReconnect(res) {
 
 async function handleLogout(res) {
   const resolved = await resolveOrCreateDeviceId(false)
-  const upstream = await gowaFetch("/app/logout", {
-    method: "GET",
-    headers: deviceHeaders(resolved.deviceId),
-  })
+  let upstream =
+    resolved.mode === "v8" && resolved.deviceId
+      ? await gowaFetch(
+          `/devices/${encodeURIComponent(resolved.deviceId)}/logout`,
+          {
+            method: "POST",
+            headers: deviceHeaders(resolved.deviceId),
+          }
+        )
+      : { ok: false, status: 404, body: null }
+
+  if (!upstream.ok && (upstream.status === 404 || upstream.status === 405)) {
+    upstream = await gowaFetch("/app/logout", {
+      method: "GET",
+      headers: deviceHeaders(resolved.deviceId),
+    })
+  }
   if (!upstream.ok) {
     return sendJson(res, 502, {
       ok: false,
       error:
         upstream.body?.message ||
-        `GOWA returned HTTP ${upstream.status} on /app/logout`,
+        `GOWA returned HTTP ${upstream.status} on logout`,
       raw: upstream.body,
     })
   }
