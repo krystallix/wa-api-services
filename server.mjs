@@ -181,10 +181,12 @@ function normalizeDevice(raw) {
   const state = String(raw.state || raw.status || "").toLowerCase()
 
   let connected = false
-  if (typeof raw.logged_in === "boolean") {
-    connected = raw.logged_in
-  } else if (typeof raw.is_logged_in === "boolean") {
+  if (typeof raw.is_logged_in === "boolean") {
     connected = raw.is_logged_in
+  } else if (typeof raw.logged_in === "boolean") {
+    connected = raw.logged_in
+  } else if (typeof raw.is_connected === "boolean") {
+    connected = raw.is_connected
   } else if (typeof raw.connected === "boolean") {
     connected = raw.connected
   } else if (state) {
@@ -213,17 +215,23 @@ async function listGowaDevices() {
   const v8 = await gowaFetch("/devices", { method: "GET" })
   if (v8.ok) {
     const baseDevices = extractRawList(v8.body).map(normalizeDevice)
-    // Enrich each v8 device with live GET /devices/{id}/status so connected/logged_in/jid are always accurate
+    // Enrich each v8 device with live status (/devices/{id}/status or /app/status)
     const enriched = await Promise.all(
       baseDevices.map(async (dev) => {
         if (!dev.id) return dev
-        const st = await gowaFetch(
+        let st = await gowaFetch(
           `/devices/${encodeURIComponent(dev.id)}/status`,
           {
             method: "GET",
             headers: deviceHeaders(dev.id),
           }
         )
+        if (!st.ok) {
+          st = await gowaFetch("/app/status", {
+            method: "GET",
+            headers: deviceHeaders(dev.id),
+          })
+        }
         if (!st.ok || !st.body) return dev
         const liveRaw =
           st.body?.results && typeof st.body.results === "object"
