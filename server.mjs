@@ -467,8 +467,14 @@ const server = http.createServer(async (req, res) => {
       error: `Route ${method} ${pathname} not found.`,
     })
   } catch (err) {
-    const message =
+    const cause =
+      err instanceof Error && "cause" in err ? err.cause : undefined
+    const detail = cause?.code
+      ? `${cause.code}${cause.message ? `: ${cause.message}` : ""}`
+      : cause?.message
+    const baseMsg =
       err instanceof Error ? err.message : "Internal server error"
+    const message = detail ? `${baseMsg} (${detail})` : baseMsg
     console.error(`[wa-api] ${method} ${pathname} error:`, err)
     return sendJson(res, 500, { ok: false, error: message })
   }

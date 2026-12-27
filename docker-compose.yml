@@ -11,6 +11,8 @@ services:
       - WHATSAPP_AUTO_MARK_READ=false
       - WHATSAPP_CHAT_STORAGE=false
     command: rest
+    networks:
+      - wa_internal
 
   wa-api:
     build:
@@ -29,6 +31,12 @@ services:
       - ANTI_BAN_MIN_DELAY_MS=${ANTI_BAN_MIN_DELAY_MS:-2500}
       - ANTI_BAN_MAX_DELAY_MS=${ANTI_BAN_MAX_DELAY_MS:-6000}
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
+    networks:
+      - wa_internal
+
+networks:
+  wa_internal:
+    driver: bridge
 
 volumes:
   gowa_storages:
